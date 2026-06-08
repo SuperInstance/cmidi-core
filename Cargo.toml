@@ -1,10 +1,12 @@
 [package]
+rust-version = "1.70"
 name = "cmidi-core"
 version = "0.2.0"
 edition = "2021"
 description = "Conversational MIDI protocol — encode multi-agent discourse as symbolic music"
 license = "MIT"
 repository = "https://github.com/SuperInstance/cmidi-core"
+documentation = "https://docs.rs/cmidi-core"
 readme = "README.md"
 keywords = ["midi", "agents", "conversation", "cmidi", "multi-agent"]
 categories = ["data-structures", "multimedia::encoding"]
