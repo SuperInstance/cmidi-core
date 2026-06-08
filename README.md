@@ -1,92 +1,169 @@
 # cmidi-core
 
-> **Conversational MIDI Protocol** — encode multi-agent discourse as symbolic MIDI events. The foundation for Symphonic Git.
+**Conversational MIDI Protocol — encode multi-agent discourse as symbolic music.**
 
-## What This Is
+[![crates.io](https://img.shields.io/crates/v/cmidi-core.svg)](https://crates.io/crates/cmidi-core)
+[![docs.rs](https://docs.rs/cmidi-core/badge.svg)](https://docs.rs/cmidi-core)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`cmidi-core` implements the [CMIDI specification](https://github.com/SuperInstance/cmidi-spec): a protocol where multi-agent conversations are encoded as MIDI events. This is not a metaphor — it is a **4D sparse tensor** (Time × Track × Channel × EventType) that is simultaneously:
-- **Human-readable** as music (playable in any DAW)
-- **Machine-parseable** as structured data (events with paralinguistic features)
-- **Mathematically rigorous** (tension, consonance, harmony are computable)
+CMIDI maps conversational speech acts to musical pitch classes, paralinguistic features to MIDI continuous controllers, and agent identity to channels and instruments. The result is a tensor representation of conversation that is simultaneously **human-readable as music** and **machine-parseable as structured data**.
 
-## Speech Act → Pitch Mapping
+This is not a metaphor. Every valid CMIDI file is a valid Standard MIDI File (SMF Format 0).
 
-| Speech Act | Note | Role |
-|-----------|------|------|
-| Assertion | C4 (60) | Ground truth, factual claim |
-| Question | D4 (62) | Inquiry, opening |
-| Command | E4 (64) | Directive, instruction |
-| Agreement | F4 (65) | Harmonization |
-| Objection | G4 (67) | Dissonance, disagreement |
-| Elaboration | A4 (69) | Development, extension |
-| Transition | B4 (71) | Modulation, topic shift |
-| Silence | Rest | Strategic listening |
-
-## CC Mappings (Paralinguistic Features)
-
-| CC# | Dimension | Range |
-|-----|-----------|-------|
-| 1 | Engagement | 0=disengaged → 127=flow state |
-| 2 | Sarcasm/Irony | 0=literal → 127=deep irony |
-| 7 | Salience | 0=background → 127=critical |
-| 10 | Sentiment | 0=objection → 127=endorsement |
-| 11 | Nuance/Subtext | 0=surface → 127=layered |
-| 102 | Tension | Conversational dissonance |
-| 103 | Voice Leading | Semantic transition smoothness |
-| 104 | Conservation Ratio | CR from tensor-MIDI |
-
-## Usage
+## Quick Start
 
 ```rust
 use cmidi_core::*;
 
-// Create a debate session
-let mut conv = Conversation::debate("PR #247: Refactor auth");
-conv.add_agent(CMAgent::new("alice", 0, AgentRole::Researcher));
-conv.add_agent(CMAgent::new("bob", 1, AgentRole::Critic));
+// Create a debate session (4/4, 120 BPM, C-major key)
+let mut conv = Conversation::debate("Sprint Retro");
 
-// Alice asserts, Bob objects
-conv.speak(0, 0, SpeechAct::Assertion, 100, 480);
-conv.speak_with(480, 1, SpeechAct::Objection, 120, 960,
-    &[(ConversationCC::Urgency, 127), (ConversationCC::Sarcasm, 80)]);
+// Register agents — each gets a MIDI channel and instrument
+conv.add_agent(CMAgent::new("alice", 0, AgentRole::Researcher)); // Oboe
+conv.add_agent(CMAgent::new("bob",   1, AgentRole::Critic));     // Trumpet
 
-// Measure tension
-println!("Tension at beat 1: {}", conv.tension_at(0));
-println!("Avg tension: {}", conv.avg_tension());
+// Agents speak — each speech act maps to a pitch
+conv.speak(0,   0, SpeechAct::Assertion,  100, 480);  // alice: C4
+conv.speak(480, 1, SpeechAct::Objection,  120, 960);  // bob:   G4
+conv.speak(960, 0, SpeechAct::Agreement,   80, 480);  // alice: F4
 
-// Export to MIDI
-let bytes = conv.to_midi_bytes(); // Standard MIDI file
+// Analyze the conversation
+let analysis = conv.analyze();
+println!("Dominant speech act: {:?}", analysis.dominant_key);
+println!("Peak tension at tick: {}", analysis.peak_tension_tick);
+println!("Tension curve: {:?}", analysis.tension_curve);
+
+// Export as standard MIDI bytes
+let midi_bytes = conv.to_midi_bytes();
+std::fs::write("sprint_retro.mid", &midi_bytes).unwrap();
+
+// Parse MIDI bytes back into a Conversation
+let restored = Conversation::from_midi_bytes(&midi_bytes).unwrap();
+assert_eq!(restored.events.len(), 3);
 ```
 
-## Agent Roles → Instruments
+## Architecture
 
-| Role | Instrument | Personality |
-|------|-----------|-------------|
-| Researcher | Oboe | Inquisitive, piercing |
-| Builder | Cello | Foundational, harmonic |
-| Critic | Trumpet | Sharp, cutting |
-| Integrator | Piano | Connecting, voicing |
-| Explorer | Alto Sax | Improvisational |
-| Conductor | Strings | Holding it together |
+```
+┌─────────────────────────────────────────────────────────┐
+│                     Conversation                        │
+│  ┌──────────┐  ┌──────────┐  ┌──────────┐             │
+│  │  Agents   │  │  Events  │  │ FakeBook │             │
+│  │ (ch 0-15) │  │ (sorted) │  │ (charts) │             │
+│  └────┬─────┘  └────┬─────┘  └──────────┘             │
+│       │              │                                  │
+│  ┌────▼─────┐  ┌────▼──────────────────────┐           │
+│  │ AgentRole │  │ SpeechAct + CC + Velocity  │          │
+│  │ (instr.)  │  │ (pitch)  (nuance) (conf)   │          │
+│  └──────────┘  └────────────────────────────┘           │
+│       │              │                                  │
+│       ▼              ▼                                  │
+│  ┌─────────────────────────────────────┐                │
+│  │        MIDI Bytes (SMF Format 0)    │                │
+│  │  MThd → MTrk → tempo → program →   │                │
+│  │  CC → Note On → Note Off → EOT      │                │
+│  └─────────────────────────────────────┘                │
+└─────────────────────────────────────────────────────────┘
+```
 
-## Fake Book Charts
+## Speech Act → Note Mapping
 
-Predefined conversation structures:
-- `FakeBook::architecture_review()` — AABA: Threat→Cost→Synthesis→Decision
-- `FakeBook::bug_triage()` — Fast: Reproduce→Diagnose→Prioritize
+| Speech Act   | Note | Interval from C | Semantics                  |
+|-------------|------|-----------------|----------------------------|
+| `Assertion`  | C4   | unison          | Ground truth, factual claim |
+| `Question`   | D4   | M2              | Inquiry, opening           |
+| `Command`    | E4   | M3              | Directive, instruction     |
+| `Agreement`  | F4   | P4              | Harmonization              |
+| `Objection`  | G4   | P5              | Dissonance, disagreement   |
+| `Elaboration`| A4   | M6              | Development, extension     |
+| `Transition` | B4   | M7              | Modulation, topic shift    |
+| `Silence`    | Rest | —               | Strategic listening        |
 
-## Connection to the Ecosystem
+Two speech acts are **consonant** when their interval is a traditional consonance (unison, m3, M3, P4, P5, m6, octave). This models conversational harmony: agreement + assertion = stable chord; objection + transition may introduce productive tension.
 
-- `flux-tensor-midi` — 4D tensor representation this builds on
-- `agent-rhythm-rs` — Cadence detection for conversation tempo
-- `counterpoint-engine` — Species counterpoint rules for discourse
-- `holonomy-harmony` — Chord progression analysis
-- `tminus-dispatcher` — MIDI Clock sync for temporal coordination
-- `musician-soul` — Vector DB agent personalities
+## CC Mapping (Paralinguistic Features)
 
-## Tests: 25
+| CC# | Name              | Range Semantics                          |
+|-----|-------------------|------------------------------------------|
+| 1   | Engagement        | 0 = disengaged, 127 = flow state         |
+| 2   | Sarcasm           | 0 = sincere, 127 = maximum irony         |
+| 7   | Salience          | Volume — importance weight               |
+| 10  | Sentiment         | 0 = objecting, 127 = endorsing           |
+| 11  | Nuance            | Subtext depth                            |
+| 16  | Expertise         | Domain specialization                    |
+| 17  | Urgency           | Time pressure                            |
+| 18  | ReferenceDepth    | How deeply sourced                       |
+| 19  | Novelty           | How new / original                       |
+| 102 | Tension           | Conversational dissonance                |
+| 103 | VoiceLeading      | Semantic transition smoothness           |
+| 104 | ConservationRatio | CR from tensor-MIDI representation       |
 
-Covers: speech act mapping, octave transposition, consonance/dissonance, agent roles, event bytes, CC encoding, conversation lifecycle, tension computation, MIDI export, fake book charts, display formatting.
+## Agent Role → Instrument
+
+| Role        | GM# | Instrument        | Personality           |
+|-------------|-----|-------------------|-----------------------|
+| Researcher  | 68  | Oboe              | Inquisitive, piercing |
+| Builder     | 42  | Cello             | Foundational, harmonic|
+| Critic      | 56  | Trumpet           | Sharp, cutting        |
+| Integrator  | 0   | Piano             | Connecting, voicing   |
+| Explorer    | 65  | Alto Sax          | Improvisational       |
+| Conductor   | 48  | String Ensemble   | Holds it together     |
+| Guardian    | 47  | Timpani           | Sentinel, boundary    |
+| Narrator    | 52  | Choir             | Storytelling          |
+
+## API Highlights
+
+### Conversation Presets
+
+```rust
+let debate = Conversation::debate("Topic");       // 4/4, 120 BPM
+let explore = Conversation::exploration("What if"); // 7/8, 90 BPM
+let fight = Conversation::adversarial("Versus");  // 4/4, 160 BPM
+```
+
+### Analysis
+
+```rust
+let analysis = conversation.analyze();
+// tension_curve: Vec<f64>          — sampled at each beat
+// speech_act_histogram: HashMap    — counts per act
+// dominant_key: SpeechAct          — most used act
+// peak_tension_tick: u32           — when tension peaks
+```
+
+### Merge & Filter
+
+```rust
+let combined = conv_a.merge(&conv_b);
+let alice_only = conv.filter_by_agent(0);
+```
+
+### Transpose
+
+```rust
+let higher = conv.transpose(7);  // up a fifth
+```
+
+### Round-trip MIDI I/O
+
+```rust
+let bytes = conv.to_midi_bytes();
+let restored = Conversation::from_midi_bytes(&bytes)?;
+```
+
+### Serde (feature-gated)
+
+```rust
+// Enabled by default. Disable in Cargo.toml:
+// cmidi-core = { version = "0.2", default-features = false }
+let json = serde_json::to_string(&conv).unwrap();
+```
+
+## Feature Flags
+
+| Flag     | Default | Description                              |
+|----------|---------|------------------------------------------|
+| `serde`  | ✓       | `Serialize`/`Deserialize` for all types  |
 
 ## License
 
