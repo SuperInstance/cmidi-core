@@ -1,0 +1,9 @@
+[package]
+name = "cmidi-core"
+version = "0.1.0"
+edition = "2021"
+description = "Conversational MIDI protocol — encode multi-agent discourse as symbolic music"
+license = "MIT"
+repository = "https://github.com/SuperInstance/cmidi-core"
+keywords = ["midi", "agents", "conversation", "cmidi", "multi-agent"]
+categories = ["data-structures", "multimedia::encoding"]
