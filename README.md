@@ -8,7 +8,14 @@
 
 CMIDI maps conversational speech acts to musical pitch classes, paralinguistic features to MIDI continuous controllers, and agent identity to channels and instruments. The result is a tensor representation of conversation that is simultaneously **human-readable as music** and **machine-parseable as structured data**.
 
-This is not a metaphor. Every valid CMIDI file is a valid Standard MIDI File (SMF Format 0).
+This is not a metaphor. Every exported file is a valid Standard MIDI File (SMF Format 0).
+
+## Install
+
+```toml
+[dependencies]
+cmidi-core = "0.3"
+```
 
 ## Quick Start
 
@@ -125,7 +132,7 @@ let fight = Conversation::adversarial("Versus");  // 4/4, 160 BPM
 
 ```rust
 let analysis = conversation.analyze();
-// tension_curve: Vec<f64>          — sampled at each beat
+// tension_curve: Vec<f64>          — sampled at each beat (first 100,000)
 // speech_act_histogram: HashMap    — counts per act
 // dominant_key: SpeechAct          — most used act
 // peak_tension_tick: u32           — when tension peaks
@@ -149,13 +156,20 @@ let higher = conv.transpose(7);  // up a fifth
 ```rust
 let bytes = conv.to_midi_bytes();
 let restored = Conversation::from_midi_bytes(&bytes)?;
+let exact = conv.try_to_midi_bytes()?; // an error rather than any adjustment
 ```
+
+The MIDI file holds the events, tempo, resolution, and each agent's channel and role. It does not hold the title, key, time signature, agent ids or confidence. Use serde to keep everything.
+
+`to_midi_bytes` adjusts what MIDI cannot hold: channels are taken modulo 16, velocities kept in 1–127, controller values cut to 127, and a note is cut short where the same speech act by the same channel starts again. Silence writes nothing. `try_to_midi_bytes` returns an error in all these cases. Tempo is stored to the nearest microsecond per beat.
+
+Importing keeps white-key notes and the controllers listed above, when they come just before a note. Damaged or cut-off files are an error.
 
 ### Serde (feature-gated)
 
 ```rust
 // Enabled by default. Disable in Cargo.toml:
-// cmidi-core = { version = "0.2", default-features = false }
+// cmidi-core = { version = "0.3", default-features = false }
 let json = serde_json::to_string(&conv).unwrap();
 ```
 

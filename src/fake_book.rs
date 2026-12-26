@@ -144,7 +144,9 @@ impl FakeBook {
 
     /// Total number of bars across all sections.
     pub fn total_bars(&self) -> u32 {
-        self.form.iter().map(|s| s.bars).sum()
+        self.form
+            .iter()
+            .fold(0, |total, s| total.saturating_add(s.bars))
     }
 }
 

@@ -113,7 +113,7 @@ impl SpeechAct {
         }
         // Extract the pitch class (0–11) from the default note, then shift.
         let base = self.note() % 12;
-        (base + octave * 12).min(127)
+        base.saturating_add(octave.saturating_mul(12)).min(127)
     }
 
     /// Signed interval in semitones from `self` to `other`.

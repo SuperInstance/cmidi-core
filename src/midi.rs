@@ -19,7 +19,10 @@
 //! └─────────────────────────────────────────────────────┘
 //! ```
 
+use std::collections::{HashMap, VecDeque};
+
 use crate::agent::{AgentRole, CMAgent};
+use crate::cc::ConversationCC;
 use crate::conversation::Conversation;
 use crate::event::CMidiEvent;
 use crate::speech_act::SpeechAct;
@@ -76,10 +79,32 @@ fn read_var_len(data: &[u8]) -> Option<(u32, usize)> {
 // Conversation → MIDI bytes
 // ═══════════════════════════════════════════════════════════════════════
 
+/// The largest delta time a Standard MIDI File can hold (four bytes).
+const MAX_DELTA: u32 = 0x0FFF_FFFF;
+/// Used when the tempo is not a positive number (120 BPM).
+const DEFAULT_MICROS_PER_BEAT: u32 = 500_000;
+
+/// An event's channel, note, start and end, as written to the file.
+struct Note {
+    channel: u8,
+    note: u8,
+    start: u64,
+    end: u64,
+    velocity: u8,
+    ccs: Vec<[u8; 3]>,
+}
+
 /// Export a conversation as raw MIDI bytes (SMF Format 0, single track).
 ///
-/// This is the primary serialization pathway. The output is a valid
-/// Standard MIDI File that any MIDI player can render.
+/// The output is always a valid Standard MIDI File. What MIDI cannot hold is
+/// adjusted: channels are taken modulo 16, velocities are kept in 1–127,
+/// controller values are cut to 127, and a note is cut short where the same
+/// speech act by the same channel starts again. Silence writes nothing.
+/// Use [`try_conversation_to_midi`] to get an error instead.
+///
+/// Stored: events, tempo (to the microsecond per beat), resolution, and each
+/// agent's channel and role. Not stored: title, key, time signature, agent
+/// ids and confidence. Serialize with serde to keep everything.
 ///
 /// # Example
 ///
@@ -94,25 +119,56 @@ fn read_var_len(data: &[u8]) -> Option<(u32, usize)> {
 /// assert!(bytes.starts_with(b"MThd"));
 /// ```
 pub fn conversation_to_midi(conv: &Conversation) -> Vec<u8> {
-    let mut bytes = vec![];
+    let mut notes: Vec<Note> = conv
+        .events
+        .iter()
+        .filter(|e| e.speech_act != SpeechAct::Silence)
+        .map(|e| Note {
+            channel: e.agent_channel & 0x0F,
+            note: e.speech_act.note(),
+            start: u64::from(e.tick),
+            end: u64::from(e.tick) + u64::from(e.duration),
+            velocity: e.velocity.clamp(1, 127),
+            ccs: e
+                .cc_bytes()
+                .iter()
+                .map(|&[status, cc, value]| [status, cc, value.min(127)])
+                .collect(),
+        })
+        .collect();
+    // By start time; at one time, zero-length notes first. Stable otherwise.
+    notes.sort_by_key(|n| (n.start, n.end > n.start));
 
-    // ── Header chunk: MThd ──────────────────────────────────────
-    bytes.extend_from_slice(b"MThd");
-    bytes.extend_from_slice(&[0, 0, 0, 6]); // header length is always 6
-    bytes.extend_from_slice(&[0, 0]); // format 0 (single track)
-    bytes.extend_from_slice(&[0, 1]); // 1 track
-    bytes.extend_from_slice(&(conv.ticks_per_beat as u16).to_be_bytes());
+    // One sounding note per channel and pitch: cut the earlier one short.
+    let mut latest: HashMap<(u8, u8), usize> = HashMap::new();
+    for i in 0..notes.len() {
+        let (key, start) = ((notes[i].channel, notes[i].note), notes[i].start);
+        if let Some(j) = latest.insert(key, i) {
+            notes[j].end = notes[j].end.min(start);
+        }
+    }
 
-    // ── Track chunk: MTrk ──────────────────────────────────────
-    let mut track_data = vec![];
+    // (time, is a start, order, bytes): at one time, ends come before starts.
+    let mut messages: Vec<(u64, bool, usize, Vec<[u8; 3]>)> = Vec::new();
+    for (i, n) in notes.into_iter().enumerate() {
+        let mut on = n.ccs;
+        on.push([0x90 | n.channel, n.note, n.velocity]);
+        let off = [0x80 | n.channel, n.note, 0];
+        if n.end > n.start {
+            messages.push((n.start, true, i, on));
+            messages.push((n.end, false, i, vec![off]));
+        } else {
+            on.push(off);
+            messages.push((n.start, true, i, on));
+        }
+    }
+    messages.sort_by_key(|m| (m.0, m.1, m.2));
 
-    // Tempo meta-event: FF 51 03 + 3-byte microseconds-per-beat
-    track_data.push(0x00); // delta time = 0
-    track_data.extend_from_slice(&[0xFF, 0x51, 0x03]);
-    let micros_per_beat = (60_000_000.0 / conv.tempo_bpm) as u32;
-    track_data.push((micros_per_beat >> 16) as u8);
-    track_data.push((micros_per_beat >> 8) as u8);
-    track_data.push(micros_per_beat as u8);
+    let mut track_data = vec![0x00, 0xFF, 0x51, 0x03];
+    let micros = micros_per_beat(conv.tempo_bpm).map_or(DEFAULT_MICROS_PER_BEAT, |m| {
+        m.clamp(1.0, 16_777_215.0) as u32
+    });
+    track_data.extend_from_slice(&micros.to_be_bytes()[1..]);
 
     // Program Change events for each agent
     for agent in &conv.agents {
@@ -120,57 +176,174 @@ pub fn conversation_to_midi(conv: &Conversation) -> Vec<u8> {
         track_data.extend_from_slice(&[0xC0 | (agent.channel & 0x0F), agent.instrument()]);
     }
 
-    // Sort events by tick for correct delta-time ordering
-    let mut sorted = conv.events.clone();
-    sorted.sort_by_key(|e| e.tick);
-
-    // Write each event: CC values → Note On → duration delta → Note Off
-    let mut last_tick = 0u32;
-    for event in &sorted {
-        let delta = event.tick.saturating_sub(last_tick);
-        write_var_len(&mut track_data, delta);
-
-        // CC messages precede the note they modify
-        for cc_bytes in event.cc_bytes() {
-            track_data.extend_from_slice(&cc_bytes);
+    let mut now = 0u64;
+    for (time, _, _, parts) in messages {
+        for part in parts {
+            let mut delta = time - now;
+            // A longer gap is bridged with empty text events.
+            while delta > u64::from(MAX_DELTA) {
+                write_var_len(&mut track_data, MAX_DELTA);
+                track_data.extend_from_slice(&[0xFF, 0x01, 0x00]);
+                delta -= u64::from(MAX_DELTA);
+            }
+            write_var_len(&mut track_data, delta as u32);
+            track_data.extend_from_slice(&part);
+            now = time;
         }
-
-        // Note On
-        track_data.extend_from_slice(&event.note_on_bytes());
-
-        // Duration delta before Note Off
-        write_var_len(&mut track_data, event.duration);
-        track_data.extend_from_slice(&event.note_off_bytes());
-
-        last_tick = event.tick + event.duration;
     }
 
     // End-of-track meta-event
-    track_data.push(0x00);
-    track_data.extend_from_slice(&[0xFF, 0x2F, 0x00]);
+    track_data.extend_from_slice(&[0x00, 0xFF, 0x2F, 0x00]);
 
-    // Track header
+    let division = conv.ticks_per_beat.clamp(1, 0x7FFF) as u16;
+    let mut bytes = b"MThd\x00\x00\x00\x06\x00\x00\x00\x01".to_vec();
+    bytes.extend_from_slice(&division.to_be_bytes());
     bytes.extend_from_slice(b"MTrk");
     bytes.extend_from_slice(&(track_data.len() as u32).to_be_bytes());
     bytes.extend_from_slice(&track_data);
-
     bytes
+}
+
+fn micros_per_beat(bpm: f64) -> Option<f64> {
+    (bpm.is_finite() && bpm > 0.0).then(|| (60_000_000.0 / bpm).round())
+}
+
+/// Like [`conversation_to_midi`], but an error if any event would not load
+/// back as it is, or the tempo, resolution or a channel is out of range.
+pub fn try_conversation_to_midi(conv: &Conversation) -> Result<Vec<u8>, String> {
+    if !micros_per_beat(conv.tempo_bpm).is_some_and(|m| (1.0..=16_777_215.0).contains(&m)) {
+        return Err(format!(
+            "tempo {} BPM cannot be stored in MIDI",
+            conv.tempo_bpm
+        ));
+    }
+    if !(1..=0x7FFF).contains(&conv.ticks_per_beat) {
+        return Err("ticks_per_beat must be 1 to 32767".into());
+    }
+    if conv.agents.iter().any(|a| a.channel > 15) {
+        return Err("agent channel above 15".into());
+    }
+    let mut spans = Vec::new();
+    for e in &conv.events {
+        if e.speech_act == SpeechAct::Silence {
+            return Err("MIDI has no event for Silence".into());
+        }
+        if e.agent_channel > 15
+            || !(1..=127).contains(&e.velocity)
+            || e.cc_values.iter().any(|&(_, v)| v > 127)
+        {
+            return Err(format!(
+                "event at tick {}: channel, velocity or controller value out of MIDI range",
+                e.tick
+            ));
+        }
+        let (start, length) = (u64::from(e.tick), u64::from(e.duration));
+        spans.push((e.agent_channel, e.speech_act.note(), start, start + length));
+    }
+    spans.sort_unstable();
+    if spans
+        .windows(2)
+        .any(|w| (w[0].0, w[0].1) == (w[1].0, w[1].1) && w[1].2 < w[0].3)
+    {
+        return Err("the same speech act overlaps itself on one channel".into());
+    }
+    Ok(conversation_to_midi(conv))
 }
 
 // ═══════════════════════════════════════════════════════════════════════
 // MIDI bytes → Conversation (reverse parsing)
 // ═══════════════════════════════════════════════════════════════════════
 
+/// A bounds-checked reader over the track bytes.
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if n > self.0.len() {
+            return Err("MIDI data is cut short".into());
+        }
+        let (head, tail) = self.0.split_at(n);
+        self.0 = tail;
+        Ok(head)
+    }
+
+    fn byte(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn var_len(&mut self) -> Result<u32, String> {
+        let (value, used) = read_var_len(self.0).ok_or("invalid variable-length number")?;
+        self.take(used)?;
+        Ok(value)
+    }
+}
+
+fn role_of(program: u8) -> AgentRole {
+    match program {
+        68 => AgentRole::Researcher,
+        42 => AgentRole::Builder,
+        56 => AgentRole::Critic,
+        65 => AgentRole::Explorer,
+        48 => AgentRole::Conductor,
+        47 => AgentRole::Guardian,
+        52 => AgentRole::Narrator,
+        _ => AgentRole::Integrator, // 0 and anything else
+    }
+}
+
+fn cc_of(number: u8) -> Option<ConversationCC> {
+    use ConversationCC::*;
+    [
+        Engagement,
+        Sarcasm,
+        Salience,
+        Sentiment,
+        Nuance,
+        Expertise,
+        Urgency,
+        ReferenceDepth,
+        Novelty,
+        Tension,
+        VoiceLeading,
+        ConservationRatio,
+    ]
+    .into_iter()
+    .find(|cc| cc.cc_number() == number)
+}
+
+fn add_agent(conv: &mut Conversation, channel: u8, program: u8) {
+    conv.agents.push(CMAgent::new(
+        &format!("agent-{channel}"),
+        channel,
+        role_of(program),
+    ));
+}
+
+fn set_tempo(conv: &mut Conversation, body: &[u8]) -> Result<(), String> {
+    let &[a, b, c] = body else {
+        return Err("tempo event is not three bytes".into());
+    };
+    let micros = u32::from_be_bytes([0, a, b, c]);
+    if micros == 0 {
+        return Err("tempo is zero".into());
+    }
+    conv.tempo_bpm = 60_000_000.0 / f64::from(micros);
+    Ok(())
+}
+
 /// Parse raw MIDI bytes (SMF Format 0) back into a [`Conversation`].
 ///
-/// This is a best-effort reverse mapping. Only events whose pitch class
-/// maps to a known [`SpeechAct`] are retained; all others are silently
-/// ignored.
+/// Only notes whose pitch class is a [`SpeechAct`] (the white keys) and the
+/// controllers in [`ConversationCC`] are kept, the latter when they come just
+/// before a note on the same channel at the same time. Other events are ignored.
+///
+/// Files written by cmidi-core 0.2.0 or earlier with controller values were not
+/// valid MIDI; they are recognised and read.
 ///
 /// # Errors
 ///
 /// Returns a human-readable error string if the bytes are not a valid
-/// SMF Format 0 file.
+/// one-track file, are cut short, or leave a note on.
 ///
 /// # Example
 ///
@@ -187,158 +360,204 @@ pub fn conversation_to_midi(conv: &Conversation) -> Vec<u8> {
 /// assert_eq!(restored.events[0].speech_act, SpeechAct::Assertion);
 /// ```
 pub fn conversation_from_midi(data: &[u8]) -> Result<Conversation, String> {
-    // ── Validate and parse MThd header ──────────────────────────
-    if data.len() < 14 {
-        return Err("data too short for MIDI header".into());
-    }
-    if &data[0..4] != b"MThd" {
+    let mut file = Reader(data);
+    if file.take(4)? != b"MThd" {
         return Err("missing MThd header".into());
     }
-    let header_len = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
-    if header_len != 6 {
-        return Err(format!("unexpected header length: {}", header_len));
+    let header = file.take(10)?;
+    if header[..4] != [0, 0, 0, 6] {
+        return Err("unexpected header length".into());
     }
-    // format and tracks
-    let _format = u16::from_be_bytes([data[8], data[9]]);
-    let _tracks = u16::from_be_bytes([data[10], data[11]]);
-    let ticks_per_beat = u16::from_be_bytes([data[12], data[13]]) as u32;
+    let tracks = u16::from_be_bytes([header[6], header[7]]);
+    if tracks != 1 {
+        return Err(format!("expected one track, found {tracks}"));
+    }
+    let division = u16::from_be_bytes([header[8], header[9]]);
+    if division == 0 || division >= 0x8000 {
+        return Err("unsupported time division".into());
+    }
 
     let mut conv = Conversation::new("Imported", 120.0, SpeechAct::Assertion);
-    conv.ticks_per_beat = ticks_per_beat;
+    conv.ticks_per_beat = u32::from(division);
 
-    // ── Parse MTrk chunk ────────────────────────────────────────
-    let track_offset = 8 + header_len;
-    if data.len() < track_offset + 8 {
-        return Err("missing MTrk chunk".into());
+    // Chunks of other types are skipped, as the format requires.
+    let track = loop {
+        let kind = file.take(4)?;
+        let len = file.take(4)?;
+        let len = u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize;
+        let body = file.take(len)?;
+        if kind == b"MTrk" {
+            break body;
+        }
+    };
+
+    if let Some(old) = read_0_2(&conv, track) {
+        return Ok(old);
     }
-    if &data[track_offset..track_offset + 4] != b"MTrk" {
-        return Err("missing MTrk chunk".into());
-    }
-    let track_len = u32::from_be_bytes([
-        data[track_offset + 4],
-        data[track_offset + 5],
-        data[track_offset + 6],
-        data[track_offset + 7],
-    ]) as usize;
-    let track_start = track_offset + 8;
-    let track_data = &data[track_start..track_start + track_len];
+    read_track(&mut conv, track)?;
+    Ok(conv)
+}
 
-    // Walk the track byte by byte
-    let mut pos = 0usize;
-    let mut abs_tick = 0u32;
-    // Track pending note-ons so we can compute duration on note-off
-    // Key: (channel, note) → (tick, velocity)
-    let mut pending: std::collections::HashMap<(u8, u8), (u32, u8)> =
-        std::collections::HashMap::new();
+fn read_track(conv: &mut Conversation, track: &[u8]) -> Result<(), String> {
+    let mut track = Reader(track);
+    let mut time = 0u64;
+    let mut running = None;
+    // Controllers seen at the current time, waiting for their note, per channel.
+    let mut controls: [Vec<(ConversationCC, u8)>; 16] = Default::default();
+    // Notes still on: (channel, note) → (order of the note on, event so far)
+    let mut pending: HashMap<(u8, u8), VecDeque<(usize, CMidiEvent)>> = HashMap::new();
+    let mut done: Vec<(usize, CMidiEvent)> = Vec::new();
+    let mut order = 0;
 
-    while pos < track_data.len() {
-        // Read delta time
-        let (delta, consumed) = read_var_len(&track_data[pos..]).ok_or("invalid var-len")?;
-        pos += consumed;
-        abs_tick += delta;
+    loop {
+        let delta = track.var_len()?;
+        if delta > 0 {
+            controls.iter_mut().for_each(Vec::clear);
+        }
+        time = time.saturating_add(u64::from(delta));
 
-        let status = track_data[pos];
-
-        // Meta-event
-        if status == 0xFF {
-            let meta_type = track_data[pos + 1];
-            let (meta_len, lc) = read_var_len(&track_data[pos + 2..]).ok_or("invalid meta len")?;
-            if meta_type == 0x51 {
-                // Tempo: 3 bytes big-endian microseconds per beat
-                let body_start = pos + 2 + lc;
-                if meta_len == 3 && body_start + 3 <= track_data.len() {
-                    let micros = u32::from_be_bytes([
-                        0,
-                        track_data[body_start],
-                        track_data[body_start + 1],
-                        track_data[body_start + 2],
-                    ]);
-                    conv.tempo_bpm = 60_000_000.0 / micros as f64;
+        let first = track.byte()?;
+        match first {
+            0xFF => {
+                let kind = track.byte()?;
+                let len = track.var_len()? as usize;
+                let body = track.take(len)?;
+                running = None;
+                match kind {
+                    0x2F => break,
+                    0x51 => set_tempo(conv, body)?,
+                    _ => {}
                 }
+                continue;
             }
-            pos += 2 + lc + meta_len as usize;
+            0xF0 | 0xF7 => {
+                let len = track.var_len()? as usize;
+                track.take(len)?;
+                running = None;
+                continue;
+            }
+            0xF1..=0xFE => return Err(format!("unexpected status byte {first:#x}")),
+            _ => {}
+        }
+        // A data byte here means the previous status applies again.
+        let (status, mut one) = if first >= 0x80 {
+            running = Some(first);
+            (first, None)
+        } else {
+            (running.ok_or("data byte without a status")?, Some(first))
+        };
+        let channel = status & 0x0F;
+        let mut data = || -> Result<u8, String> {
+            let b = match one.take() {
+                Some(b) => b,
+                None => track.byte()?,
+            };
+            if b > 127 {
+                return Err("data byte above 127".into());
+            }
+            Ok(b)
+        };
+        let a = data()?;
+        if matches!(status & 0xF0, 0xC0 | 0xD0) {
+            if status & 0xF0 == 0xC0 {
+                add_agent(conv, channel, a);
+            }
             continue;
         }
-
-        // Running status: if MSB is 0, reuse previous status byte
-        // (For simplicity, we assume fresh status bytes in CMIDI output.)
-        let event_type = status & 0xF0;
-        let channel = status & 0x0F;
-
-        match event_type {
-            // Program Change: 0xC0–0xCF
-            0xC0 => {
-                let program = track_data[pos + 1];
-                // Try to match to an AgentRole
-                let role = match program {
-                    68 => AgentRole::Researcher,
-                    42 => AgentRole::Builder,
-                    56 => AgentRole::Critic,
-                    0 => AgentRole::Integrator,
-                    65 => AgentRole::Explorer,
-                    48 => AgentRole::Conductor,
-                    47 => AgentRole::Guardian,
-                    52 => AgentRole::Narrator,
-                    _ => AgentRole::Integrator, // fallback
-                };
-                let agent = CMAgent::new(&format!("agent-{}", channel), channel, role);
-                conv.agents.push(agent);
-                pos += 2;
-            }
-            // Note On: 0x90–0x9F (velocity 0 = note off)
-            0x90 => {
-                let note = track_data[pos + 1];
-                let velocity = track_data[pos + 2];
-                if velocity == 0 {
-                    // Velocity 0 is equivalent to Note Off
-                    if let Some((start_tick, _vel)) = pending.remove(&(channel, note)) {
-                        let pitch_class = note % 12;
-                        if let Some(act) = SpeechAct::from_pitch_class(pitch_class) {
-                            let event = CMidiEvent::new(
-                                start_tick,
-                                channel,
-                                act,
-                                _vel,
-                                abs_tick - start_tick,
-                            );
-                            conv.events.push(event);
-                        }
-                    }
-                } else {
-                    pending.insert((channel, note), (abs_tick, velocity));
+        let b = data()?;
+        match status & 0xF0 {
+            0x90 if b > 0 => {
+                let cc_values = std::mem::take(&mut controls[usize::from(channel)]);
+                if let Some(act) = SpeechAct::from_pitch_class(a % 12) {
+                    let start = u32::try_from(time).map_err(|_| "note starts too late")?;
+                    let mut event = CMidiEvent::new(start, channel, act, b, 0);
+                    event.cc_values = cc_values;
+                    pending
+                        .entry((channel, a))
+                        .or_default()
+                        .push_back((order, event));
+                    order += 1;
                 }
-                pos += 3;
             }
-            // Note Off: 0x80–0x8F
-            0x80 => {
-                let note = track_data[pos + 1];
-                let _velocity = track_data[pos + 2]; // usually 0
-                if let Some((start_tick, vel)) = pending.remove(&(channel, note)) {
-                    let pitch_class = note % 12;
-                    if let Some(act) = SpeechAct::from_pitch_class(pitch_class) {
-                        let event =
-                            CMidiEvent::new(start_tick, channel, act, vel, abs_tick - start_tick);
-                        conv.events.push(event);
-                    }
+            // Note off, or note on with velocity 0
+            0x80 | 0x90 => {
+                if let Some((n, mut event)) =
+                    pending.get_mut(&(channel, a)).and_then(VecDeque::pop_front)
+                {
+                    event.duration = u32::try_from(time - u64::from(event.tick))
+                        .map_err(|_| "note is too long")?;
+                    done.push((n, event));
                 }
-                pos += 3;
             }
-            // CC: 0xB0–0xBF
             0xB0 => {
-                let _cc_num = track_data[pos + 1];
-                let _cc_val = track_data[pos + 2];
-                // Attach to the most recent pending note on this channel, if any.
-                // This is a heuristic — CMIDI writes CC before Note On.
-                pos += 3;
+                if let Some(cc) = cc_of(a) {
+                    controls[usize::from(channel)].push((cc, b));
+                }
             }
-            // Anything else: skip (sys-ex, etc.)
-            _ => {
-                pos += 1;
-            }
+            _ => {}
         }
     }
 
-    Ok(conv)
+    if pending.values().any(|notes| !notes.is_empty()) {
+        return Err("a note is never turned off".into());
+    }
+    done.sort_by_key(|&(n, _)| n);
+    conv.events = done.into_iter().map(|(_, event)| event).collect();
+    Ok(())
+}
+
+/// Read the layout written up to 0.2.0: for each event, one delta time, the
+/// controllers and the note on with no delta between them, the duration and the
+/// note off. Silence is two groups of three zero bytes.
+///
+/// `None` if the track is not exactly that, or if it has no controller or
+/// silence, in which case it is ordinary MIDI.
+fn read_0_2(header: &Conversation, track: &[u8]) -> Option<Conversation> {
+    let mut conv = header.clone();
+    let mut track = Reader(track);
+    let [0, 0xFF, 0x51, 3, a, b, c] = *track.take(7).ok()? else {
+        return None;
+    };
+    set_tempo(&mut conv, &[a, b, c]).ok()?;
+    while let [0, status @ 0xC0..=0xCF, program, ..] = *track.0 {
+        add_agent(&mut conv, status & 0x0F, program);
+        track.take(3).ok()?;
+    }
+    let (mut time, mut marked) = (0u64, false);
+    while track.0 != [0, 0xFF, 0x2F, 0] {
+        time += u64::from(track.var_len().ok()?);
+        let mut ccs = Vec::new();
+        while let [status @ 0xB0..=0xBF, number, value, ..] = *track.0 {
+            ccs.push((status & 0x0F, cc_of(number)?, value));
+            track.take(3).ok()?;
+        }
+        let on = track.take(3).ok()?;
+        let duration = track.var_len().ok()?;
+        let off = track.take(3).ok()?;
+        if on == [0, 0, 0] && off == [0, 0, 0] {
+            marked = true;
+        } else {
+            let channel = on[0] & 0x0F;
+            if on[0] & 0xF0 != 0x90 || off != [0x80 | channel, on[1], 0] {
+                return None;
+            }
+            if ccs.iter().any(|&(ch, _, _)| ch != channel) {
+                return None;
+            }
+            marked |= !ccs.is_empty();
+            let mut event = CMidiEvent::new(
+                u32::try_from(time).ok()?,
+                channel,
+                SpeechAct::from_pitch_class(on[1] % 12)?,
+                on[2],
+                duration,
+            );
+            event.cc_values = ccs.into_iter().map(|(_, cc, v)| (cc, v)).collect();
+            conv.events.push(event);
+        }
+        time += u64::from(duration);
+    }
+    marked.then_some(conv)
 }
 
 // ═══════════════════════════════════════════════════════════════════════
