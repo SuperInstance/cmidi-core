@@ -316,13 +316,8 @@ pub fn conversation_from_midi(data: &[u8]) -> Result<Conversation, String> {
                 if let Some((start_tick, vel)) = pending.remove(&(channel, note)) {
                     let pitch_class = note % 12;
                     if let Some(act) = SpeechAct::from_pitch_class(pitch_class) {
-                        let event = CMidiEvent::new(
-                            start_tick,
-                            channel,
-                            act,
-                            vel,
-                            abs_tick - start_tick,
-                        );
+                        let event =
+                            CMidiEvent::new(start_tick, channel, act, vel, abs_tick - start_tick);
                         conv.events.push(event);
                     }
                 }

@@ -118,7 +118,11 @@ impl CMidiEvent {
         if self.speech_act == SpeechAct::Silence {
             return [0, 0, 0];
         }
-        [0x80 | (self.agent_channel & 0x0F), self.speech_act.note(), 0]
+        [
+            0x80 | (self.agent_channel & 0x0F),
+            self.speech_act.note(),
+            0,
+        ]
     }
 
     /// CC messages as raw MIDI byte triples.

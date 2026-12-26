@@ -277,7 +277,10 @@ impl Conversation {
         for i in 0..active.len() {
             for j in (i + 1)..active.len() {
                 total_pairs += 1;
-                if !active[i].speech_act.is_consonant_with(&active[j].speech_act) {
+                if !active[i]
+                    .speech_act
+                    .is_consonant_with(&active[j].speech_act)
+                {
                     dissonant_pairs += 1;
                 }
             }
@@ -582,7 +585,7 @@ mod tests {
     fn test_conversation_seconds() {
         let mut conv = Conversation::debate("Test"); // 120 BPM
         conv.speak(0, 0, SpeechAct::Assertion, 100, 480); // 1 beat
-        // 60/120 = 0.5s per beat
+                                                          // 60/120 = 0.5s per beat
         assert!((conv.duration_seconds() - 0.5).abs() < 0.01);
     }
 
@@ -654,7 +657,10 @@ mod tests {
             SpeechAct::Objection,
             110,
             960,
-            &[(ConversationCC::Urgency, 127), (ConversationCC::Sarcasm, 80)],
+            &[
+                (ConversationCC::Urgency, 127),
+                (ConversationCC::Sarcasm, 80),
+            ],
         );
         let bytes = conv.to_midi_bytes();
         assert!(bytes.starts_with(b"MThd"));
@@ -670,7 +676,10 @@ mod tests {
             SpeechAct::Objection,
             120,
             480,
-            &[(ConversationCC::Sarcasm, 90), (ConversationCC::Urgency, 127)],
+            &[
+                (ConversationCC::Sarcasm, 90),
+                (ConversationCC::Urgency, 127),
+            ],
         );
         assert_eq!(conv.events.len(), 1);
         assert_eq!(conv.events[0].cc_values.len(), 2);
