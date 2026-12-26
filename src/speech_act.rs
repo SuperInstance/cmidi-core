@@ -113,7 +113,7 @@ impl SpeechAct {
         }
         // Extract the pitch class (0–11) from the default note, then shift.
         let base = self.note() % 12;
-        (base + octave * 12).min(127)
+        base.saturating_add(octave.saturating_mul(12)).min(127)
     }
 
     /// Signed interval in semitones from `self` to `other`.
@@ -224,7 +224,7 @@ impl fmt::Display for SpeechAct {
 /// # Example
 ///
 /// ```
-    /// use cmidi_core::SpeechAct;
+/// use cmidi_core::SpeechAct;
 /// use std::str::FromStr;
 ///
 /// assert_eq!(SpeechAct::from_str("assertion").unwrap(), SpeechAct::Assertion);
@@ -298,13 +298,31 @@ mod tests {
 
     #[test]
     fn test_from_str_full_names() {
-        assert_eq!(SpeechAct::from_str("assertion").unwrap(), SpeechAct::Assertion);
-        assert_eq!(SpeechAct::from_str("question").unwrap(), SpeechAct::Question);
+        assert_eq!(
+            SpeechAct::from_str("assertion").unwrap(),
+            SpeechAct::Assertion
+        );
+        assert_eq!(
+            SpeechAct::from_str("question").unwrap(),
+            SpeechAct::Question
+        );
         assert_eq!(SpeechAct::from_str("command").unwrap(), SpeechAct::Command);
-        assert_eq!(SpeechAct::from_str("agreement").unwrap(), SpeechAct::Agreement);
-        assert_eq!(SpeechAct::from_str("objection").unwrap(), SpeechAct::Objection);
-        assert_eq!(SpeechAct::from_str("elaboration").unwrap(), SpeechAct::Elaboration);
-        assert_eq!(SpeechAct::from_str("transition").unwrap(), SpeechAct::Transition);
+        assert_eq!(
+            SpeechAct::from_str("agreement").unwrap(),
+            SpeechAct::Agreement
+        );
+        assert_eq!(
+            SpeechAct::from_str("objection").unwrap(),
+            SpeechAct::Objection
+        );
+        assert_eq!(
+            SpeechAct::from_str("elaboration").unwrap(),
+            SpeechAct::Elaboration
+        );
+        assert_eq!(
+            SpeechAct::from_str("transition").unwrap(),
+            SpeechAct::Transition
+        );
         assert_eq!(SpeechAct::from_str("silence").unwrap(), SpeechAct::Silence);
     }
 
@@ -316,8 +334,14 @@ mod tests {
 
     #[test]
     fn test_from_str_case_insensitive() {
-        assert_eq!(SpeechAct::from_str("ASSERTION").unwrap(), SpeechAct::Assertion);
-        assert_eq!(SpeechAct::from_str("Objection").unwrap(), SpeechAct::Objection);
+        assert_eq!(
+            SpeechAct::from_str("ASSERTION").unwrap(),
+            SpeechAct::Assertion
+        );
+        assert_eq!(
+            SpeechAct::from_str("Objection").unwrap(),
+            SpeechAct::Objection
+        );
     }
 
     #[test]

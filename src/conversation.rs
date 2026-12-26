@@ -26,6 +26,31 @@ use crate::speech_act::SpeechAct;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+/// The most beats that `analyze` and `avg_tension` sample.
+pub const MAX_ANALYSIS_BEATS: usize = 100_000;
+
+/// Fraction of pairs of sounding speech acts that are dissonant, from the count
+/// of each act (indexed by declaration order; Silence is ignored).
+fn dissonance(counts: &[u64; 8]) -> f64 {
+    let acts = SpeechAct::all();
+    let (mut dissonant, mut total) = (0.0, 0.0);
+    for (i, a) in acts.iter().enumerate() {
+        for b in &acts[i..] {
+            let (m, n) = (counts[*a as usize] as f64, counts[*b as usize] as f64);
+            let pairs = if a == b { m * (m - 1.0) / 2.0 } else { m * n };
+            total += pairs;
+            if !a.is_consonant_with(b) {
+                dissonant += pairs;
+            }
+        }
+    }
+    if total == 0.0 {
+        0.0
+    } else {
+        dissonant / total
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // ConversationAnalysis — full statistical profile
 // ═══════════════════════════════════════════════════════════════════════
@@ -237,7 +262,7 @@ impl Conversation {
     pub fn duration_ticks(&self) -> u32 {
         self.events
             .iter()
-            .map(|e| e.tick + e.duration)
+            .map(|e| e.tick.saturating_add(e.duration))
             .max()
             .unwrap_or(0)
     }
@@ -258,51 +283,52 @@ impl Conversation {
     /// active speech-act intervals. Returns 0.0 when fewer than two
     /// voices are active.
     pub fn tension_at(&self, tick: u32) -> f64 {
-        // Collect all events that are sounding at this tick
-        let active: Vec<&CMidiEvent> = self
-            .events
-            .iter()
-            .filter(|e| {
-                tick >= e.tick && tick < e.tick + e.duration && e.speech_act != SpeechAct::Silence
-            })
-            .collect();
-
-        if active.len() < 2 {
-            return 0.0;
-        }
-
-        // Count dissonant pairs
-        let mut dissonant_pairs = 0;
-        let mut total_pairs = 0;
-        for i in 0..active.len() {
-            for j in (i + 1)..active.len() {
-                total_pairs += 1;
-                if !active[i].speech_act.is_consonant_with(&active[j].speech_act) {
-                    dissonant_pairs += 1;
-                }
+        let mut counts = [0u64; 8];
+        for e in &self.events {
+            if tick >= e.tick && tick < e.tick.saturating_add(e.duration) {
+                counts[e.speech_act as usize] += 1;
             }
         }
-        if total_pairs == 0 {
-            return 0.0;
+        dissonance(&counts)
+    }
+
+    /// Tension at each of the first `samples` beats, in one pass over the events.
+    fn beat_tensions(&self, samples: usize) -> Vec<f64> {
+        let tpb = u64::from(self.ticks_per_beat.max(1));
+        let beat = |tick: u32| ((u64::from(tick) + tpb - 1) / tpb).min(samples as u64) as usize;
+        let mut changes = vec![[0i64; 8]; samples + 1];
+        for e in &self.events {
+            let act = e.speech_act as usize;
+            changes[beat(e.tick)][act] += 1;
+            changes[beat(e.tick.saturating_add(e.duration))][act] -= 1;
         }
-        dissonant_pairs as f64 / total_pairs as f64
+        let mut now = [0i64; 8];
+        changes[..samples]
+            .iter()
+            .map(|change| {
+                now.iter_mut().zip(change).for_each(|(n, c)| *n += c);
+                dissonance(&now.map(|n| n as u64))
+            })
+            .collect()
+    }
+
+    /// Beats that `analyze` and `avg_tension` sample.
+    fn beats(&self) -> usize {
+        let duration = self.duration_ticks();
+        if duration == 0 {
+            return 0;
+        }
+        let beats = (duration / self.ticks_per_beat.max(1)).max(1) as usize;
+        beats.min(MAX_ANALYSIS_BEATS)
     }
 
     /// Average tension across the whole conversation (sampled at each beat).
     pub fn avg_tension(&self) -> f64 {
-        if self.events.is_empty() {
+        let curve = self.beat_tensions(self.beats());
+        if curve.is_empty() {
             return 0.0;
         }
-        let dur = self.duration_ticks();
-        if dur == 0 {
-            return 0.0;
-        }
-        // Sample once per beat for efficiency
-        let n_samples = (dur / self.ticks_per_beat).max(1);
-        let total: f64 = (0..n_samples)
-            .map(|i| self.tension_at(i * self.ticks_per_beat))
-            .sum();
-        total / n_samples as f64
+        curve.iter().sum::<f64>() / curve.len() as f64
     }
 
     // ══════════════════════════════════════════════════════════════
@@ -314,6 +340,12 @@ impl Conversation {
     /// Delegates to [`crate::midi::conversation_to_midi`].
     pub fn to_midi_bytes(&self) -> Vec<u8> {
         crate::midi::conversation_to_midi(self)
+    }
+
+    /// Like [`to_midi_bytes`](Self::to_midi_bytes), but an error instead of
+    /// adjusting anything MIDI cannot hold.
+    pub fn try_to_midi_bytes(&self) -> Result<Vec<u8>, String> {
+        crate::midi::try_conversation_to_midi(self)
     }
 
     /// Parse raw MIDI bytes back into a Conversation.
@@ -432,17 +464,8 @@ impl Conversation {
     /// ```
     pub fn analyze(&self) -> ConversationAnalysis {
         // Build the tension curve — one sample per beat
-        let dur = self.duration_ticks();
-        let n_samples = if dur == 0 {
-            0
-        } else {
-            (dur / self.ticks_per_beat).max(1)
-        };
-        let tension_curve: Vec<f64> = (0..n_samples)
-            .map(|i| self.tension_at(i * self.ticks_per_beat))
-            .collect();
+        let tension_curve = self.beat_tensions(self.beats());
 
-        // Find the tick with peak tension
         let peak_tension_tick = if tension_curve.is_empty() {
             0
         } else {
@@ -451,7 +474,7 @@ impl Conversation {
                 .enumerate()
                 .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
                 .unwrap();
-            idx as u32 * self.ticks_per_beat
+            idx as u32 * self.ticks_per_beat.max(1)
         };
 
         // Build the speech-act histogram
@@ -465,7 +488,7 @@ impl Conversation {
         // Determine the dominant speech act
         let dominant_key = histogram
             .iter()
-            .max_by_key(|(_, &count)| count)
+            .max_by_key(|(act, &count)| (count, std::cmp::Reverse(act.note())))
             .map(|(act, _)| *act)
             .unwrap_or(SpeechAct::Silence);
 
@@ -582,7 +605,7 @@ mod tests {
     fn test_conversation_seconds() {
         let mut conv = Conversation::debate("Test"); // 120 BPM
         conv.speak(0, 0, SpeechAct::Assertion, 100, 480); // 1 beat
-        // 60/120 = 0.5s per beat
+                                                          // 60/120 = 0.5s per beat
         assert!((conv.duration_seconds() - 0.5).abs() < 0.01);
     }
 
@@ -654,7 +677,10 @@ mod tests {
             SpeechAct::Objection,
             110,
             960,
-            &[(ConversationCC::Urgency, 127), (ConversationCC::Sarcasm, 80)],
+            &[
+                (ConversationCC::Urgency, 127),
+                (ConversationCC::Sarcasm, 80),
+            ],
         );
         let bytes = conv.to_midi_bytes();
         assert!(bytes.starts_with(b"MThd"));
@@ -670,7 +696,10 @@ mod tests {
             SpeechAct::Objection,
             120,
             480,
-            &[(ConversationCC::Sarcasm, 90), (ConversationCC::Urgency, 127)],
+            &[
+                (ConversationCC::Sarcasm, 90),
+                (ConversationCC::Urgency, 127),
+            ],
         );
         assert_eq!(conv.events.len(), 1);
         assert_eq!(conv.events[0].cc_values.len(), 2);

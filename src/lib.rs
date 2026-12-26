@@ -143,7 +143,8 @@ pub mod speech_act;
 
 pub use agent::{AgentRole, CMAgent};
 pub use cc::ConversationCC;
-pub use conversation::{Conversation, ConversationAnalysis, EventIterator};
+pub use conversation::{Conversation, ConversationAnalysis, EventIterator, MAX_ANALYSIS_BEATS};
 pub use event::CMidiEvent;
 pub use fake_book::{FakeBook, FakeBookSection};
+pub use midi::{conversation_from_midi, conversation_to_midi, try_conversation_to_midi};
 pub use speech_act::SpeechAct;
